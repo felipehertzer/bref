@@ -89,8 +89,9 @@ final class LambdaRuntime
      * destructors), so the application closes what it holds open. A database connection, for one, says
      * goodbye instead of being cut by the kernel, which the database logs as an aborted connection.
      *
-     * The signal goes to the runtime's own process. Where PHP runs under a `bootstrap` shell script,
-     * the script has to pass the signal on (the one of the Bref layers does not: see "Shutdown" in
+     * Lambda signals every process of the runtime, PHP included, and ends the environment as soon as
+     * the `bootstrap` process is gone. Where PHP runs under a `bootstrap` shell script, the script has
+     * to stay until PHP has exited (the one of the Bref layers does not: see "Shutdown" in
      * docs/runtimes/function.mdx).
      *
      * Lambda refuses the registration once the execution environment is initialized, which is where a
