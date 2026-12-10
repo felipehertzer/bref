@@ -7,6 +7,7 @@ use Bref\Context\Context;
 use Bref\Context\ContextBuilder;
 use Bref\Event\Handler;
 use CurlHandle;
+use CurlMultiHandle;
 use Exception;
 use JsonException;
 use Psr\Http\Server\RequestHandlerInterface;
@@ -41,8 +42,16 @@ final class LambdaRuntime
      */
     private const ERROR_JSON_FLAGS = JSON_INVALID_UTF8_SUBSTITUTE;
 
+    /**
+     * The name the runtime registers itself under as an internal Lambda extension.
+     */
+    private const EXTENSION_NAME = 'bref';
+
     private ?CurlHandle $curlHandleNext = null;
     private ?CurlHandle $curlHandleResult = null;
+    /** Set when the process exits on shutdown: the wait for the next invocation goes through it. */
+    private ?CurlMultiHandle $curlMultiHandle = null;
+    private ?CurlHandle $curlHandleExtension = null;
     private string $apiUrl;
     private Invoker $invoker;
     private string $layer;
@@ -67,6 +76,85 @@ final class LambdaRuntime
     {
         $this->closeCurlHandleNext();
         $this->closeCurlHandleResult();
+        $this->curlHandleExtension = null;
+        $this->curlMultiHandle = null;
+    }
+
+    /**
+     * Exit when Lambda announces that it shuts the execution environment down.
+     *
+     * Lambda ends an execution environment without a word unless an extension is registered. With one,
+     * it sends SIGTERM to the runtime first and gives it a moment: 500 ms with an internal extension,
+     * which is what this registers. Exiting on that signal runs PHP's shutdown (shutdown functions and
+     * destructors), so the application closes what it holds open. A database connection, for one, says
+     * goodbye instead of being cut by the kernel, which the database logs as an aborted connection.
+     *
+     * The signal goes to the runtime's own process. Where PHP runs under a `bootstrap` shell script,
+     * the script has to pass the signal on (the one of the Bref layers does not: see "Shutdown" in
+     * docs/runtimes/function.mdx).
+     *
+     * Lambda refuses the registration once the execution environment is initialized, which is where a
+     * PHP process that replaces another one (see BREF_LOOP_MAX) finds itself: the registration of the
+     * first process still stands, so every process exits on the signal, registered or not.
+     *
+     * Does nothing without the pcntl extension.
+     *
+     * @see https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#runtimes-lifecycle-shutdown
+     */
+    public function exitOnShutdown(): void
+    {
+        if ($this->curlMultiHandle !== null || ! function_exists('pcntl_async_signals')) {
+            return;
+        }
+
+        $this->curlMultiHandle = curl_multi_init();
+
+        $extensionId = $this->registerInternalExtension();
+        if ($extensionId !== null) {
+            // The initialization only completes once every extension has asked for its next event.
+            // This one subscribes to none, so the request stays open for as long as the process lives.
+            $this->curlHandleExtension = curl_init("http://$this->apiUrl/2020-01-01/extension/event/next");
+            curl_setopt($this->curlHandleExtension, CURLOPT_HTTPHEADER, ["Lambda-Extension-Identifier: $extensionId"]);
+            curl_setopt($this->curlHandleExtension, CURLOPT_RETURNTRANSFER, true);
+            curl_multi_add_handle($this->curlMultiHandle, $this->curlHandleExtension);
+        }
+
+        pcntl_async_signals(true);
+        pcntl_signal(SIGTERM, static function (): void {
+            exit(0);
+        });
+    }
+
+    /**
+     * @return string|null The extension's identifier, null if it could not be registered.
+     *
+     * @see https://docs.aws.amazon.com/lambda/latest/dg/runtimes-extensions-api.html#extensions-registration-api-a
+     */
+    private function registerInternalExtension(): ?string
+    {
+        $extensionId = null;
+        $handle = curl_init("http://$this->apiUrl/2020-01-01/extension/register");
+        curl_setopt($handle, CURLOPT_POST, true);
+        curl_setopt($handle, CURLOPT_POSTFIELDS, '{"events":[]}');
+        curl_setopt($handle, CURLOPT_HTTPHEADER, [
+            'Content-Type: application/json',
+            'Lambda-Extension-Name: ' . self::EXTENSION_NAME,
+        ]);
+        curl_setopt($handle, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($handle, CURLOPT_TIMEOUT, 2);
+        curl_setopt($handle, CURLOPT_HEADERFUNCTION, function ($ch, $header) use (&$extensionId) {
+            if (preg_match('/^lambda-extension-identifier:\s*(\S+)/i', $header, $matches)) {
+                $extensionId = $matches[1];
+            }
+
+            return strlen($header);
+        });
+        curl_exec($handle);
+        if (curl_errno($handle) > 0 || curl_getinfo($handle, CURLINFO_HTTP_CODE) !== 200) {
+            return null;
+        }
+
+        return $extensionId;
     }
 
     /**
@@ -180,7 +268,7 @@ final class LambdaRuntime
             return strlen($chunk);
         });
 
-        curl_exec($this->curlHandleNext);
+        $this->fetchNextInvocation();
         if (curl_errno($this->curlHandleNext) > 0) {
             $message = curl_error($this->curlHandleNext);
             $this->closeCurlHandleNext();
@@ -199,6 +287,42 @@ final class LambdaRuntime
         $event = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
 
         return [$event, $context];
+    }
+
+    /**
+     * Run the request for the next invocation, which blocks until there is one.
+     *
+     * When the process exits on shutdown, the wait is cut into short steps: a signal handler runs
+     * between two PHP calls, never inside curl_exec(), which would sit through the signal.
+     */
+    private function fetchNextInvocation(): void
+    {
+        if ($this->curlMultiHandle === null) {
+            curl_exec($this->curlHandleNext);
+
+            return;
+        }
+
+        curl_multi_add_handle($this->curlMultiHandle, $this->curlHandleNext);
+        try {
+            while (true) {
+                curl_multi_exec($this->curlMultiHandle, $stillRunning);
+                // Reading the result also sets the error of the request, if any, on its handle
+                while (($done = curl_multi_info_read($this->curlMultiHandle)) !== false) {
+                    if ($done['handle'] === $this->curlHandleNext) {
+                        return;
+                    }
+                    // The extension's request ended, which the API never does: nothing more to wait for
+                    curl_multi_remove_handle($this->curlMultiHandle, $done['handle']);
+                }
+                if (curl_multi_select($this->curlMultiHandle, 0.1) === -1) {
+                    // Nothing to wait on yet: do not spin
+                    usleep(1000);
+                }
+            }
+        } finally {
+            curl_multi_remove_handle($this->curlMultiHandle, $this->curlHandleNext);
+        }
     }
 
     /**

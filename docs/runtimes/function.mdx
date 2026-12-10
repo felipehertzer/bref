@@ -78,6 +78,31 @@ There can only be one function returned per PHP file.
 
 By default, each invocation runs in a new PHP process: nothing is kept in memory between invocations. To keep the PHP process alive between invocations and avoid the PHP startup overhead, set the `BREF_LOOP_MAX` environment variable (see [Performance](/docs/environment/performances.mdx#bref-for-event-driven-functions)). The process always restarts after a failed invocation.
 
+### Shutdown
+
+AWS Lambda ends an execution environment without warning: the PHP process is killed, and what it held open (a database connection, a socket) is cut. A database logs each of these as an aborted connection.
+
+The function runtime asks Lambda to announce the shutdown instead: it registers an [internal extension](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#runtimes-lifecycle-shutdown), which makes Lambda send `SIGTERM` to the runtime and wait up to 500 ms before it ends the environment. On that signal the PHP process exits normally: shutdown functions and destructors run, and connections are closed properly. This holds for every PHP process of the execution environment, the ones started by `BREF_LOOP_MAX` included.
+
+Lambda sends the signal to the `bootstrap` process, which in the Bref layers is a shell script that starts PHP. The script must pass the signal on, which the one in the layers does not do. Add a `bootstrap` file like this one at the root of your project (Lambda runs it instead of the layer's), make it executable (`chmod +x bootstrap`) and include it in the deployed package:
+
+```sh filename="bootstrap"
+#!/bin/sh
+
+# Pass Lambda's shutdown signal on to PHP and wait for it to exit
+trap 'kill -TERM "$php" 2>/dev/null; wait "$php"; exit 0' TERM
+
+while true
+do
+    php /opt/bref/bootstrap.php 2>&1 &
+    php=$!
+    # As in the layer's script, a failed PHP process ends the runtime: Lambda starts a new one
+    wait "$php" || exit $?
+done
+```
+
+Without that file nothing changes: the signal does not reach PHP, and the process is killed as before.
+
 ### Context
 
 The function is invoked with the `$event` parameter as well as a `$context` parameter. This parameter can be optionally declared if you want to use it:
