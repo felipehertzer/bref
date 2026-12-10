@@ -101,7 +101,9 @@ do
 done
 ```
 
-Without that file nothing changes: the signal does not reach PHP, and the process is killed as before.
+A project whose root already has a `bootstrap` directory, like a Laravel application, cannot add that file. Put the script in a [Lambda layer](https://docs.aws.amazon.com/lambda/latest/dg/chapter-layers.html) of your own instead, as `bootstrap` at the root of the layer, and add the layer to the function's `layers`. Lambda applies layers in order and Bref's comes first, so the `/opt/bootstrap` of your layer replaces the one of the Bref layer.
+
+Without such a script nothing changes: the signal does not reach PHP, and the process is killed as before.
 
 ### Context
 
