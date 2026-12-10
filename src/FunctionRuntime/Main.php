@@ -28,6 +28,9 @@ class Main
         Bref::events()->beforeStartup();
 
         $lambdaRuntime = LambdaRuntime::fromEnvironmentVariable('function');
+        // A function keeps what it opened (database connections...) from one invocation to the next:
+        // closing it properly needs to know when Lambda ends the execution environment
+        $lambdaRuntime->exitOnShutdown();
 
         $container = Bref::getContainer();
 
