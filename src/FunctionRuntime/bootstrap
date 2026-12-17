@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+export OPENSSL_CONF="${OPENSSL_CONF:-/opt/bref/etc/openssl.cnf}"
+
+# Lambda signals PHP too. The shell runs this trap after the foreground PHP process exits.
+trap 'exit 0' TERM
+
+while true
+do
+    php /opt/bref/bootstrap.php 2>&1
+    # Only the first worker can register extensions. A new bootstrap starts with a clean environment.
+    export BREF_RUNTIME_RESTARTED=1
+done

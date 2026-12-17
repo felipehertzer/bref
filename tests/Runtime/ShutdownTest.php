@@ -23,6 +23,8 @@ class ShutdownTest extends TestCase
     private $runtime = null;
     /** @var resource|null */
     private $runtimeOutput = null;
+    /** @var resource|null */
+    private $runtimeErrors = null;
 
     protected function setUp(): void
     {
@@ -56,6 +58,31 @@ class ShutdownTest extends TestCase
         $this->assertSame(0, $status['exitcode']);
         // The exit went through PHP's shutdown: that is where an application closes what it holds open
         $this->assertSame("handled an invocation\nshutdown function ran\n", stream_get_contents($this->runtimeOutput));
+    }
+
+    public function test the bootstrap waits for a replacement worker before exiting()
+    {
+        // Run the packaged script with a stand-in for /opt/bref/bootstrap.php. The first worker
+        // exits normally. The second signals its parent and checks it is still alive during cleanup.
+        $script = <<<'SH'
+            unset BREF_RUNTIME_RESTARTED
+            php() {
+                if [ -z "$BREF_RUNTIME_RESTARTED" ]; then
+                    echo first
+                    return 0
+                fi
+                sh -c 'kill -TERM "$1"; sleep 0.05; kill -0 "$1" && echo "finished $BREF_RUNTIME_RESTARTED"' worker "$$"
+            }
+            . "$1"
+            SH;
+        $this->runtime = proc_open(
+            ['/bin/sh', '-c', $script, 'test', __DIR__ . '/../../src/FunctionRuntime/bootstrap'],
+            [['file', '/dev/null', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+            $pipes,
+        );
+
+        $this->assertSame(0, $this->waitForExit()['exitcode']);
+        $this->assertSame("first\nfinished 1\n", stream_get_contents($pipes[1]));
     }
 
     public function test a runtime registers an extension to be told about the shutdown()
@@ -98,9 +125,10 @@ class ShutdownTest extends TestCase
     public function test a process that replaces the registered one exits on shutdown too()
     {
         // BREF_LOOP_MAX: the process that registered the extension is gone, this one takes over
-        $this->startApi(initialized: true);
-        $this->startRuntime();
+        $this->startApi('initialized');
+        $this->startRuntime(restarted: true);
         $this->waitFor('the runtime to wait for its second invocation', fn () => $this->requestsTo('/2018-06-01/runtime/invocation/next') === 2);
+        $this->assertSame(0, $this->requestsTo('/2020-01-01/extension/register'));
         $this->assertSame(0, $this->requestsTo('/2020-01-01/extension/event/next'));
 
         proc_terminate($this->runtime, SIGTERM);
@@ -110,10 +138,37 @@ class ShutdownTest extends TestCase
         $this->assertSame("handled an invocation\nshutdown function ran\n", stream_get_contents($this->runtimeOutput));
     }
 
-    private function startApi(bool $initialized = false): void
+    public function test an older bootstrap can restart PHP without a warning()
+    {
+        $this->startApi('initialized');
+        $this->startRuntime();
+        $this->waitFor('the next invocation', fn () => $this->requestsTo('/2018-06-01/runtime/invocation/next') === 2);
+        $this->assertSame(1, $this->requestsTo('/2020-01-01/extension/register'));
+        $this->assertSame(0, $this->requestsTo('/2020-01-01/extension/event/next'));
+
+        proc_terminate($this->runtime, SIGTERM);
+        $this->assertSame(0, $this->waitForExit()['exitcode']);
+        $this->assertSame('', stream_get_contents($this->runtimeErrors));
+        $this->assertSame("handled an invocation\nshutdown function ran\n", stream_get_contents($this->runtimeOutput));
+    }
+
+    public function test a registration failure is logged and the invocation still runs()
+    {
+        $this->startApi('unavailable');
+        $this->startRuntime();
+        $this->waitFor('the next invocation', fn () => $this->requestsTo('/2018-06-01/runtime/invocation/next') === 2);
+        $this->assertSame(0, $this->requestsTo('/2020-01-01/extension/event/next'));
+
+        proc_terminate($this->runtime, SIGTERM);
+        $this->assertSame(0, $this->waitForExit()['exitcode']);
+        $this->assertStringContainsString('failed to register the shutdown extension (HTTP 400)', stream_get_contents($this->runtimeErrors));
+        $this->assertSame("handled an invocation\nshutdown function ran\n", stream_get_contents($this->runtimeOutput));
+    }
+
+    private function startApi(string $registration = ''): void
     {
         $this->api = proc_open(
-            [PHP_BINARY, __DIR__ . '/Fixtures/shutdown/api.php', '8127', $this->log, $initialized ? 'initialized' : ''],
+            [PHP_BINARY, __DIR__ . '/Fixtures/shutdown/api.php', '8127', $this->log, $registration],
             [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']],
             $pipes,
         );
@@ -124,14 +179,17 @@ class ShutdownTest extends TestCase
         });
     }
 
-    private function startRuntime(): void
+    private function startRuntime(bool $restarted = false): void
     {
         $this->runtime = proc_open(
-            [PHP_BINARY, __DIR__ . '/Fixtures/shutdown/runtime.php', self::API],
-            [['file', '/dev/null', 'r'], ['pipe', 'w'], ['file', '/dev/null', 'w']],
+            [PHP_BINARY, '-d', 'error_log=', __DIR__ . '/Fixtures/shutdown/runtime.php', self::API],
+            [['file', '/dev/null', 'r'], ['pipe', 'w'], ['pipe', 'w']],
             $pipes,
+            null,
+            ['BREF_RUNTIME_RESTARTED' => $restarted ? '1' : '0', 'BREF_PING_DISABLE' => '1'] + getenv(),
         );
         $this->runtimeOutput = $pipes[1];
+        $this->runtimeErrors = $pipes[2];
     }
 
     /**
@@ -140,9 +198,16 @@ class ShutdownTest extends TestCase
     private function waitForExit(): array
     {
         $start = microtime(true);
-        $this->waitFor('the runtime to exit', fn () => ! proc_get_status($this->runtime)['running']);
+        // Before PHP 8.3, only the first status read after exit gives the real exit code.
+        $exitCode = -1;
+        $this->waitFor('the runtime to exit', function () use (&$exitCode): bool {
+            $status = proc_get_status($this->runtime);
+            $exitCode = $status['exitcode'];
 
-        return ['exitcode' => proc_get_status($this->runtime)['exitcode'], 'seconds' => microtime(true) - $start];
+            return ! $status['running'];
+        });
+
+        return ['exitcode' => $exitCode, 'seconds' => microtime(true) - $start];
     }
 
     private function waitFor(string $what, callable $happened): void

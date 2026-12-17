@@ -80,40 +80,27 @@ By default, each invocation runs in a new PHP process: nothing is kept in memory
 
 ### Shutdown
 
-AWS Lambda ends an execution environment without warning: the PHP process is killed, and what it held open (a database connection, a socket) is cut. A database logs each of these as an aborted connection.
+A warm PHP worker can keep a database connection open between invocations. When Lambda retires the execution environment, Bref uses an [internal extension](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#runtimes-lifecycle-shutdown) to request time for a graceful shutdown. With `pcntl` enabled, PHP handles `SIGTERM` by exiting normally so shutdown functions and destructors can run.
 
-The function runtime asks Lambda to announce the shutdown instead: it registers an [internal extension](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#runtimes-lifecycle-shutdown), which makes Lambda send `SIGTERM` to the runtime and wait up to 500 ms before it ends the environment. On that signal the PHP process exits normally: shutdown functions and destructors run, and connections are closed properly. This holds for every PHP process of the execution environment, the ones started by `BREF_LOOP_MAX` included.
+Lambda sends the signal to PHP and to the `bootstrap` shell that started it, and ends the environment as soon as that shell is gone. The `bootstrap` of the Bref layers exits on the signal at once, which cuts PHP's shutdown short: its database connections are still aborted. Copy the script supplied with the function runtime to the root of your deployment package instead:
 
-Lambda sends the signal to every process of the runtime, PHP included, and ends the environment as soon as the `bootstrap` process is gone. In the Bref layers `bootstrap` is a shell script that starts PHP: the signal ends the script at once, which leaves PHP a few milliseconds at best. The script has to stay until PHP has exited. Add a `bootstrap` file like this one at the root of your project (Lambda runs it instead of the layer's), make it executable (`chmod +x bootstrap`) and include it in the deployed package:
-
-```sh filename="bootstrap"
-#!/bin/sh
-
-# Lambda signals this script and PHP, and ends the environment as soon as this script is gone:
-# stay until PHP has exited
-trap 'stopping=1' TERM
-
-while [ -z "$stopping" ]
-do
-    php /opt/bref/bootstrap.php 2>&1 &
-    php=$!
-    wait "$php"
-    status=$?
-    if [ -n "$stopping" ]; then
-        # The signal interrupted the wait: PHP got it too and is on its way out
-        wait "$php"
-        exit 0
-    fi
-    # As in the layer's script, a failed PHP process ends the runtime: Lambda starts a new one
-    [ "$status" -eq 0 ] || exit "$status"
-done
+```sh
+cp vendor/bref/bref/src/FunctionRuntime/bootstrap bootstrap
+chmod +x bootstrap
 ```
 
-The script does not pass the signal on: PHP would get it twice, and the second one can cut its shutdown short.
+If your project already has a `bootstrap` directory, as Laravel does, package the executable in a separate [Lambda layer](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html) instead. Add this layer **after** the Bref PHP layer so its `/opt/bootstrap` takes precedence.
 
-A project whose root already has a `bootstrap` directory, like a Laravel application, cannot add that file. Put the script in a [Lambda layer](https://docs.aws.amazon.com/lambda/latest/dg/chapter-layers.html) of your own instead, as `bootstrap` at the root of the layer, and add the layer to the function's `layers`. Lambda applies layers in order and Bref's comes first, so the `/opt/bootstrap` of your layer replaces the one of the Bref layer.
+```sh
+mkdir -p shutdown-layer
+cp vendor/bref/bref/src/FunctionRuntime/bootstrap shutdown-layer/bootstrap
+chmod +x shutdown-layer/bootstrap
+zip -j shutdown-layer.zip shutdown-layer/bootstrap
+```
 
-Without such a script PHP still gets the signal, but the environment ends a few milliseconds later: what the shutdown has not done by then is cut as before.
+The script keeps PHP in the foreground. When Lambda signals both processes, the shell runs its `TERM` trap after PHP exits. Forwarding the signal again can interrupt PHP during cleanup. The script also marks replacement workers after `BREF_LOOP_MAX` so only the first worker registers the extension.
+
+Lambda allows up to 500 ms for shutdown with an internal extension alone. A forced kill can interrupt cleanup. Freezing an idle environment between requests does not trigger shutdown. Finish transactions within each invocation and handle stale connections on reuse.
 
 ### Context
 

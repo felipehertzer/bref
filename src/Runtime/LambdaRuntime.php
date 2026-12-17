@@ -81,22 +81,9 @@ final class LambdaRuntime
     }
 
     /**
-     * Exit when Lambda announces that it shuts the execution environment down.
-     *
-     * Lambda ends an execution environment without a word unless an extension is registered. With one,
-     * it sends SIGTERM to the runtime first and gives it a moment: 500 ms with an internal extension,
-     * which is what this registers. Exiting on that signal runs PHP's shutdown (shutdown functions and
-     * destructors), so the application closes what it holds open. A database connection, for one, says
-     * goodbye instead of being cut by the kernel, which the database logs as an aborted connection.
-     *
-     * Lambda signals every process of the runtime, PHP included, and ends the environment as soon as
-     * the `bootstrap` process is gone. Where PHP runs under a `bootstrap` shell script, the script has
-     * to stay until PHP has exited (the one of the Bref layers does not: see "Shutdown" in
-     * docs/runtimes/function.mdx).
-     *
-     * Lambda refuses the registration once the execution environment is initialized, which is where a
-     * PHP process that replaces another one (see BREF_LOOP_MAX) finds itself: the registration of the
-     * first process still stands, so every process exits on the signal, registered or not.
+     * Give PHP a chance to run shutdown functions and destructors when Lambda retires the environment.
+     * Registering an internal extension enables SIGTERM. The bootstrap must wait for PHP to exit.
+     * Every worker needs the signal handler, including replacements after BREF_LOOP_MAX.
      *
      * Does nothing without the pcntl extension.
      *
@@ -110,14 +97,15 @@ final class LambdaRuntime
 
         $this->curlMultiHandle = curl_multi_init();
 
-        $extensionId = $this->registerInternalExtension();
+        // The shell marks replacement workers. A new Init phase resets the shell even if /tmp survives.
+        $extensionId = getenv('BREF_RUNTIME_RESTARTED') === '1' ? null : $this->registerInternalExtension();
         if ($extensionId !== null) {
             // The initialization only completes once every extension has asked for its next event.
             // This one subscribes to none, so the request stays open for as long as the process lives.
             $this->curlHandleExtension = curl_init("http://$this->apiUrl/2020-01-01/extension/event/next");
             curl_setopt($this->curlHandleExtension, CURLOPT_HTTPHEADER, ["Lambda-Extension-Identifier: $extensionId"]);
             curl_setopt($this->curlHandleExtension, CURLOPT_RETURNTRANSFER, true);
-            curl_multi_add_handle($this->curlMultiHandle, $this->curlHandleExtension);
+            $this->addToMultiHandle($this->curlHandleExtension);
         }
 
         pcntl_async_signals(true);
@@ -150,12 +138,24 @@ final class LambdaRuntime
 
             return strlen($header);
         });
-        curl_exec($handle);
-        if (curl_errno($handle) > 0 || curl_getinfo($handle, CURLINFO_HTTP_CODE) !== 200) {
+        $response = curl_exec($handle);
+        $status = curl_getinfo($handle, CURLINFO_HTTP_CODE);
+        if ($response !== false && $status === 200 && $extensionId !== null) {
+            return $extensionId;
+        }
+
+        // Older bootstraps do not flag replacement workers. Lambda rejects registration after Init.
+        if ($status === 403 && is_string($response) && (json_decode($response, true)['errorType'] ?? null) === 'Extension.InvalidExtensionState') {
             return null;
         }
 
-        return $extensionId;
+        $reason = $status === 200 ? 'missing extension identifier' : "HTTP $status";
+        if ($response === false) {
+            $reason = curl_error($handle);
+        }
+        error_log("Bref: failed to register the shutdown extension ($reason). Graceful shutdown may be unavailable.");
+
+        return null;
     }
 
     /**
@@ -304,17 +304,25 @@ final class LambdaRuntime
             return;
         }
 
-        curl_multi_add_handle($this->curlMultiHandle, $this->curlHandleNext);
+        $this->addToMultiHandle($this->curlHandleNext);
         try {
             while (true) {
-                curl_multi_exec($this->curlMultiHandle, $stillRunning);
+                $status = curl_multi_exec($this->curlMultiHandle, $stillRunning);
+                if ($status !== CURLM_OK) {
+                    throw new RuntimeException('Failed to fetch next Lambda invocation: ' . curl_multi_strerror($status));
+                }
                 // Reading the result also sets the error of the request, if any, on its handle
                 while (($done = curl_multi_info_read($this->curlMultiHandle)) !== false) {
                     if ($done['handle'] === $this->curlHandleNext) {
                         return;
                     }
-                    // The extension's request ended, which the API never does: nothing more to wait for
+                    // The extension subscribes to no events. Its request should stay open.
+                    $httpStatus = curl_getinfo($done['handle'], CURLINFO_HTTP_CODE);
+                    error_log("Bref: unexpected end of the shutdown extension request (HTTP $httpStatus, cURL {$done['result']}).");
                     curl_multi_remove_handle($this->curlMultiHandle, $done['handle']);
+                }
+                if ($stillRunning === 0) {
+                    throw new RuntimeException('Failed to fetch next Lambda invocation: no active cURL transfer');
                 }
                 if (curl_multi_select($this->curlMultiHandle, 0.1) === -1) {
                     // Nothing to wait on yet: do not spin
@@ -323,6 +331,14 @@ final class LambdaRuntime
             }
         } finally {
             curl_multi_remove_handle($this->curlMultiHandle, $this->curlHandleNext);
+        }
+    }
+
+    private function addToMultiHandle(CurlHandle $handle): void
+    {
+        $status = curl_multi_add_handle($this->curlMultiHandle, $handle);
+        if ($status !== CURLM_OK) {
+            throw new RuntimeException('Failed to start Lambda API request: ' . curl_multi_strerror($status));
         }
     }
 

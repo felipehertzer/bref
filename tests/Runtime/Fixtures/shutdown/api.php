@@ -4,13 +4,12 @@
  * A Lambda API for one execution environment: it registers an extension, hands out a single
  * invocation, then keeps the runtime and its extension waiting, as Lambda does.
  *
- * Usage: php api.php <port> <log file> [initialized]. Every request goes to the log, one JSON object
- * per line. "initialized" is an execution environment past its initialization, which registers no
- * extension any more. One process serves every connection, so ending the process ends the API.
+ * Usage: php api.php <port> <log file> [initialized|unavailable]. Every request goes to the log,
+ * one JSON object per line. One process serves every connection, so ending it ends the API.
  */
 
 [, $port, $log] = $_SERVER['argv'];
-$initialized = ($_SERVER['argv'][3] ?? '') === 'initialized';
+$registration = $_SERVER['argv'][3] ?? '';
 $server = stream_socket_server("tcp://127.0.0.1:$port", $errorCode, $errorMessage);
 if ($server === false) {
     fwrite(STDERR, "$errorMessage\n");
@@ -64,8 +63,10 @@ while (stream_select($read, $write, $except, null) !== false) {
             'body' => $body,
         ]) . "\n", FILE_APPEND);
 
-        if ($path === '/2020-01-01/extension/register' && $initialized) {
+        if ($path === '/2020-01-01/extension/register' && $registration === 'initialized') {
             $respond($stream, 403, [], '{"errorType":"Extension.InvalidExtensionState"}');
+        } elseif ($path === '/2020-01-01/extension/register' && $registration === 'unavailable') {
+            $respond($stream, 400, [], '{"errorType":"Extension.InvalidExtensionName"}');
         } elseif ($path === '/2020-01-01/extension/register') {
             $respond($stream, 200, ['Lambda-Extension-Identifier: the-extension-id'], '{"functionName":"test"}');
         } elseif ($path === '/2018-06-01/runtime/invocation/next' && ! $invoked) {
